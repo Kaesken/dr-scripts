@@ -223,6 +223,75 @@ RSpec.describe Alchemy do
       expect(sent.first(3)).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder'])
     end
 
+    # 2026-12-17 player logs (several characters): "You then crank the
+    # grinder open and remove some crushed belradi." and the herb is in the
+    # right hand, but the game sends no hand update, so Lich's hands still
+    # show the moss and nothing new is read off them. The inventory feed,
+    # which asks the game, lists what is really held.
+    context 'when the game sends no hand update for the herb the grinder hands back' do
+      # The grinder turns the fresh stack into the prepared one, but Lich's
+      # hands keep showing the fresh stack.
+      def grinder_makes_without_hand_update(ground)
+        allow_any_instance_of(Alchemy).to receive(:fput) do |_instance, command|
+          sent << command
+          fresh = command[/\Aput #(\d+) in grinder\z/, 1]
+          stack_sizes[ground.fetch(fresh)] = stack_sizes.delete(fresh) if fresh
+        end
+        allow_any_instance_of(Alchemy).to receive(:waitrt?)
+      end
+
+      # The feed's answers after the first (the snapshot taken at the start
+      # of the run): one per later refresh, each listing the hands.
+      #
+      # @param hands [Array<Hash{Symbol => String, nil}>] right: and left:
+      #   full names by id, e.g. { right: ['41', 'some crushed belradi'] }
+      def feed_then_lists_hands(*hands)
+        start = Lich::Common::Inventory.refresh
+        later = hands.map do |hand|
+          right, left = hand.values_at(:right, :left).map { |id, long| id && feed_item(id, long) }
+          double('feed snapshot of the hands', right_hand: right, left_hand: left)
+        end
+        allow(Lich::Common::Inventory).to receive(:refresh).and_return(start, *later)
+      end
+
+      it 'reads the crushed belradi off the inventory feed and merges it into the crushed stack' do
+        pack_holds('11' => 'some belradi moss', '20' => 'some crushed belradi')
+        stack_sizes.merge!('11' => 6, '20' => 36)
+        grinder_makes_without_hand_update('11' => '41')
+        feed_then_lists_hands({ right: ['41', 'some crushed belradi'] }, { right: ['20', 'some crushed belradi'] })
+
+        alchemy.prepare_ingredient(belradi)
+
+        expect(sent).to eq(['count #20', 'get #11 from mining pack', 'put #11 in grinder', 'get #20 from mining pack',
+                            'combine #41 with #20', 'count #20', 'put #20 in mining pack'])
+        expect(stack_sizes['20']).to eq(42)
+        expect(DRC).not_to have_received(:message).with(/nothing came out/)
+      end
+
+      it 'puts the crushed belradi away by its feed id when there is no crushed stack to merge into' do
+        pack_holds('11' => 'some belradi moss')
+        stack_sizes['11'] = 6
+        grinder_makes_without_hand_update('11' => '41')
+        feed_then_lists_hands({ right: ['41', 'some crushed belradi'] })
+
+        alchemy.prepare_ingredient(belradi)
+
+        expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder', 'count #41', 'put #41 in mining pack'])
+      end
+
+      it 'still says nothing came out when the feed lists no crushed belradi in hand either' do
+        pack_holds('11' => 'some belradi moss')
+        stack_sizes['11'] = 6
+        grinder_makes_without_hand_update('11' => '41')
+        feed_then_lists_hands({ right: ['11', 'some belradi moss'] })
+
+        alchemy.prepare_ingredient(belradi)
+
+        expect(DRC).to have_received(:message).with('Alchemy: nothing came out of the grinder for belradi moss #11.')
+        expect(sent).to eq(['get #11 from mining pack', 'put #11 in grinder'])
+      end
+    end
+
     # Review of #8404 (item 3): a forage and a prepare in one run. The
     # snapshot is taken before the forage, so the foraged stacks' ids are
     # carried over from the hand, not listed again.

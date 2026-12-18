@@ -159,6 +159,12 @@ class Alchemy
   # read off the hand, as is the merged stack's. A full stack goes into
   # herb_container and a smaller one into alchemy_herb_storage, as before.
   #
+  # The game sends no hand update for the herb the grinder hands back
+  # (2026-12-17 player logs, belradi moss: the text says "remove some
+  # crushed belradi" and the herb is in the right hand, but Lich's hands
+  # still show the moss), so when the hands show nothing new the inventory
+  # feed is asked what is held ({#held_in_feed}).
+  #
   # @param ingredient [Hash] the base-ingredients entry
   # @param id [String] the fresh stack's id
   # @param counts [Hash{String => Integer}] prepared stacks in
@@ -173,12 +179,13 @@ class Alchemy
       waitrt?
       true
     end
+    made ||= held_in_feed(prepared_name(ingredient), except: id)
     unless made
       DRC.message("Alchemy: nothing came out of the #{machine} for #{fresh_name(ingredient)} ##{id}.")
       return
     end
 
-    stack = merge_into_partial(made, counts)
+    stack = merge_into_partial(made, counts, prepared_name(ingredient))
     size = count_stack(stack)
     if size >= FULL_STACK
       DRCI.put_away_item?("##{stack}", @herb_container)
@@ -192,23 +199,51 @@ class Alchemy
   # Combines the prepared stack in hand with a prepared stack from
   # herb_container that has room, both by id.
   #
+  # The merged stack is one of the two ids combined. When the hands show
+  # anything else (the fresh stack the grinder took, its hand update never
+  # sent), the inventory feed is asked what is held.
+  #
   # @param made [String] the id of the prepared stack in hand
   # @param counts [Hash{String => Integer}] prepared stacks by id; the one
   #   merged is removed
+  # @param prepared [String] the prepared herb's full name
   # @return [String] the id of the stack in hand afterwards
-  def merge_into_partial(made, counts)
+  def merge_into_partial(made, counts, prepared)
     partial = counts.keys.find { |id| counts[id] < FULL_STACK }
     return made unless partial && DRCI.get_item?("##{partial}", @herb_container)
 
     counts.delete(partial)
     reply = DRC.bput("combine ##{made} with ##{partial}", *COMBINE_REPLIES)
-    held = DRCI.held_ids
-    return held.first if reply.start_with?('You combine') && held.size == 1
+    if reply.start_with?('You combine')
+      held = DRCI.held_ids
+      return held.first if held.size == 1 && [made, partial].include?(held.first)
+
+      merged = held_in_feed(prepared)
+      return merged if merged
+    end
 
     # Too large to add to, or not combined: the stack taken out goes back.
     DRCI.put_away_item?("##{partial}", @herb_container)
     counts[partial] = count_stack(partial)
     made
+  end
+
+  # The id of the one item held named +name+, as a fresh inventory feed
+  # lists the hands. The feed asks the game, so it sees an item the game
+  # put in hand without a hand update, which Lich's hands miss.
+  #
+  # @param name [String] a full name, e.g. "crushed belradi"
+  # @param except [String, Array<String>] ids never returned
+  # @return [String, nil] nil when the feed didn't answer, or no held item
+  #   or two held items have that name
+  def held_in_feed(name, except: [])
+    snapshot = Lich::Common::Inventory.refresh
+    return nil unless snapshot
+
+    skip = Array(except).map(&:to_s)
+    held = [snapshot.right_hand, snapshot.left_hand].compact
+    ids = held.select { |item| full_name(item) == name && !skip.include?(item.id.to_s) }.map { |item| item.id.to_s }.uniq
+    ids.size == 1 ? ids.first : nil
   end
 
   # The stacks named +full_name+ directly in the worn container named
